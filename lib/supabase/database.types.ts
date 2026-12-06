@@ -965,6 +965,73 @@ export type Database = {
           },
         ]
       }
+      revenue_ledger: {
+        Row: {
+          amount: number
+          creator_net: number
+          creator_user_id: string | null
+          currency: string
+          id: string
+          package_id: string | null
+          platform_fee: number
+          platform_fee_rate: number
+          purchase_id: string | null
+          recorded_at: string
+          sold_at: string
+          status: string
+        }
+        Insert: {
+          amount: number
+          creator_net: number
+          creator_user_id?: string | null
+          currency: string
+          id?: string
+          package_id?: string | null
+          platform_fee: number
+          platform_fee_rate: number
+          purchase_id?: string | null
+          recorded_at?: string
+          sold_at: string
+          status: string
+        }
+        Update: {
+          amount?: number
+          creator_net?: number
+          creator_user_id?: string | null
+          currency?: string
+          id?: string
+          package_id?: string | null
+          platform_fee?: number
+          platform_fee_rate?: number
+          purchase_id?: string | null
+          recorded_at?: string
+          sold_at?: string
+          status?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "revenue_ledger_creator_user_id_fkey"
+            columns: ["creator_user_id"]
+            isOneToOne: false
+            referencedRelation: "profiles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "revenue_ledger_package_id_fkey"
+            columns: ["package_id"]
+            isOneToOne: false
+            referencedRelation: "packages"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "revenue_ledger_purchase_id_fkey"
+            columns: ["purchase_id"]
+            isOneToOne: true
+            referencedRelation: "purchases"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       reviews: {
         Row: {
           comment: string | null
@@ -1178,6 +1245,16 @@ export type Database = {
           p_video_url: string | null
         }
         Returns: boolean
+      }
+      get_my_creator_earnings: {
+        Args: never
+        Returns: {
+          creator_net: number
+          gross_amount: number
+          platform_fee: number
+          sales_count: number
+          unpaid_net: number
+        }[]
       }
       get_chat_thread_summaries: {
         Args: never

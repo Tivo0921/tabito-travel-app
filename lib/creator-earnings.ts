@@ -3,13 +3,12 @@ import { createClient } from '@/lib/supabase/client';
 /**
  * クリエイター本人の売上集計（#19）。
  *
- * 値は DB 関数 get_my_creator_earnings() が返す。purchases の行はクリエイターに
- * 読ませない（購入者の user_id が見えるため）ので、集計値だけを受け取る。
- * 対象は status = 'completed' かつ購入時点の受取人が本人の購入。
+ * 値は DB 関数 get_my_creator_earnings() が台帳 revenue_ledger から集計して返す。
+ * 台帳は利用者から読めないので、集計値だけを受け取る。
+ * 対象は status = 'completed' かつ購入時点の受取人が本人の売上。
  * 振込の記録はまだ無いので、unpaidNet は creatorNet と同じ値になる。
- * 購入者がアカウントを削除すると、その購入は集計から外れる（purchases が
- * カスケード削除されるため。マイグレーション 20261112000001 の冒頭を参照）。
- * 振込の根拠にする前に解消すること。
+ * 台帳は購入者の列を持たず、購入者がアカウントを削除しても残るので、
+ * 購入者の退会で残高は減らない（マイグレーション 20261206000001 の冒頭を参照）。
  */
 export type CreatorEarnings = {
   salesCount: number;
