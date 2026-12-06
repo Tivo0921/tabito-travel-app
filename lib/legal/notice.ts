@@ -11,15 +11,18 @@ import type { TranslationKey } from '@/lib/i18n/dictionaries/ja';
  * 個人事業で住所・電話番号を「請求があれば遅滞なく開示する」形にする場合は、
  * その旨の文面をここにそのまま書けばよい。
  */
+/** 住所・電話番号は、特定商取引法11条ただし書きにより「請求があれば遅滞なく開示する」表示で省略する（2026-12-06 オーナー決定） */
+const DISCLOSE_ON_REQUEST = '請求があった場合は遅滞なく開示します。下記メールアドレスまでご連絡ください。';
+
 export const BUSINESS_INFO: Record<BusinessField, string | null> = {
-  sellerName: null,
-  representative: null,
-  address: null,
-  phone: null,
-  email: null,
-  // 販売価格の表示。消費税の扱い（税込か、課税事業者か）はオーナーが決めて書く。
-  // 例: 「各パッケージのページに表示された金額（税込）」
-  price: null,
+  // 個人2名の連名で運営する（2026-12-06 オーナー決定）。氏名は公的な表記に合わせること
+  sellerName: 'ユン ジョンウォン、池田 駿（個人）',
+  representative: 'ユン ジョンウォン',
+  address: DISCLOSE_ON_REQUEST,
+  phone: DISCLOSE_ON_REQUEST,
+  // 問い合わせ専用のドメインのアドレス。オーナーの個人アドレスへ転送する
+  email: 'support@tabito.site',
+  price: '各パッケージのページに表示された金額（税込）',
 };
 
 export type BusinessField = 'sellerName' | 'representative' | 'address' | 'phone' | 'email' | 'price';

@@ -61,3 +61,21 @@ describe('文言', () => {
     expect(REFUND_SECTIONS.filter((s) => s.list).map((s) => s.titleKey)).toEqual(['refund.s2.title']);
   });
 });
+
+describe('BUSINESS_INFO（公開する事業者情報）', () => {
+  it('未記入の項目が無い（本番で「未記入」が出ない）', () => {
+    expect(missingBusinessFields()).toEqual([]);
+  });
+
+  it('住所・電話番号は「請求があれば開示」の文面で、メールアドレスは個人ではなく専用の窓口', () => {
+    const rows = buildLegalNoticeRows();
+    const value = (field: string) =>
+      rows.map((r) => r.value).find((v) => v.kind === 'business' && v.field === field);
+    for (const field of ['address', 'phone']) {
+      const v = value(field);
+      expect(v?.kind === 'business' && v.value).toContain('請求があった場合は遅滞なく開示します');
+    }
+    const email = value('email');
+    expect(email?.kind === 'business' && email.value).toMatch(/^[^@\s]+@tabito\.site$/);
+  });
+});
