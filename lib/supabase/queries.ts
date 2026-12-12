@@ -1,4 +1,5 @@
 import { createClient } from './client';
+import { normalizeGuideLanguages } from '../guide-languages';
 import type {
   Guide,
   Package,
@@ -801,6 +802,28 @@ function planItemPackage(row: {
   } satisfies PlanItemPackage;
 }
 
+/** 計画の地図モード用に、概要と開始・終了地点も載せる #30 */
+function planItemPackageWithPlaces(row: Parameters<typeof planItemPackage>[0] & {
+  start_place_id: string | null;
+  start_place_name: string | null;
+  start_latitude: unknown;
+  start_longitude: unknown;
+  end_place_id: string | null;
+  end_place_name: string | null;
+  end_latitude: unknown;
+  end_longitude: unknown;
+}): PlanItemPackage {
+  const t = Array.isArray(row.package_translations)
+    ? row.package_translations[0]
+    : row.package_translations;
+  return {
+    ...planItemPackage(row),
+    summary: (t as { short_description?: string | null } | null)?.short_description ?? '',
+    start_place: packagePlace(row.start_place_id, row.start_place_name, row.start_latitude, row.start_longitude),
+    end_place: packagePlace(row.end_place_id, row.end_place_name, row.end_latitude, row.end_longitude),
+  };
+}
+
 /**
  * 自分のプロフィール（表示名・自己紹介）を取る。#31
  * 表示側は profiles を読むので、編集画面もここを見る。
@@ -940,8 +963,10 @@ export async function getPlanItems(planId: string): Promise<PlanItem[]> {
       *,
       packages(
         id, image_url, spot_count, duration_minutes,
+        start_place_id, start_place_name, start_latitude, start_longitude,
+        end_place_id, end_place_name, end_latitude, end_longitude,
         areas(name),
-        package_translations(title),
+        package_translations(title, short_description),
         guides(guide_translations(name))
       )
     `)
@@ -978,7 +1003,7 @@ export async function getPlanItems(planId: string): Promise<PlanItem[]> {
       // パッケージが削除されると package_id は SET NULL になり、
       // タイトルだけが行に残る。ここも undefined になるので、
       // 表示側は「もう無いパッケージ」として描ける
-      package: pkg ? planItemPackage(pkg) : undefined,
+      package: pkg ? planItemPackageWithPlaces(pkg) : undefined,
     } satisfies PlanItem;
   });
 }
@@ -1060,8 +1085,10 @@ export async function getPurchasedPackagesForPlan(): Promise<PlanItemPackage[]> 
       package_id,
       packages!inner(
         id, image_url, spot_count, duration_minutes,
+        start_place_id, start_place_name, start_latitude, start_longitude,
+        end_place_id, end_place_name, end_latitude, end_longitude,
         areas(name),
-        package_translations(title),
+        package_translations(title, short_description),
         guides(guide_translations(name))
       )
     `)
@@ -1079,7 +1106,8 @@ export async function getPurchasedPackagesForPlan(): Promise<PlanItemPackage[]> 
   return data
     .map((row) => (Array.isArray(row.packages) ? row.packages[0] : row.packages))
     .filter((pkg): pkg is NonNullable<typeof pkg> => Boolean(pkg))
-    .map(planItemPackage);
+    // 計画に置いた直後から地図モードに出せるよう、地点と概要も載せる #30
+    .map(planItemPackageWithPlaces);
 }
 
 /**
@@ -1249,6 +1277,9 @@ export async function expandPackageIntoPlan(
       package_id: row.package_id,
       source: row.source as PlanItem['source'],
       note: row.note,
+      // 再読み込み後（getPlanItems）と同じく、展開元のパッケージ情報を載せる。
+      // 無いと展開した直後に地図モードからパッケージが消える #30
+      package: blockItem.package,
     } satisfies PlanItem)),
   };
 }
@@ -1367,8 +1398,10 @@ export async function collapsePackageInPlan(
     .from('packages')
     .select(`
       id, image_url, spot_count, duration_minutes,
+      start_place_id, start_place_name, start_latitude, start_longitude,
+      end_place_id, end_place_name, end_latitude, end_longitude,
       areas(name),
-      package_translations(title),
+      package_translations(title, short_description),
       guides(guide_translations(name))
     `)
     .eq('id', packageId)
@@ -1446,7 +1479,7 @@ export async function collapsePackageInPlan(
     package_id: block.package_id,
     source: block.source as PlanItem['source'],
     note: block.note,
-    package: planItemPackage(pkgRow),
+    package: planItemPackageWithPlaces(pkgRow),
   } satisfies PlanItem;
 }
 
@@ -1730,7 +1763,8 @@ export async function registerAsGuide(
 
   // 0個は誰にも案内できない状態になるので作らせない。
   // updateMyGuideProfile 側にも同じ境界があり、片方だけ抜けていた
-  const normalizedLanguages = languages.filter(Boolean);
+  // 言語コード以外（'日本語' などの表示名）を DB に入れない #47
+  const normalizedLanguages = normalizeGuideLanguages(languages);
   if (normalizedLanguages.length === 0) return null;
 
   const avatarUrl = user.user_metadata?.avatar_url ?? null;
@@ -1838,8 +1872,9 @@ export async function updateMyGuideProfile(
   const location = input.location.trim();
 
   // 0個は誰にも案内できない状態になるので保存しない。UI 側でも
-  // 最後の1つを外せないようにしているが、境界はここで決める
-  const languages = input.languages.filter(Boolean);
+  // 最後の1つを外せないようにしているが、境界はここで決める。
+  // 言語コード以外（'日本語' などの表示名）は読み替えるか落とす #47
+  const languages = normalizeGuideLanguages(input.languages);
   if (languages.length === 0) return 'error';
 
   const { data, error } = await supabase
@@ -2049,57 +2084,64 @@ export async function createCreatorPackage(
  * 同じ文言（所有権を疑う文言）を出すことになる。
  * - forbidden: 自分のコンテンツではない（RLS が0件で返した）
  * - error:     通信・サーバー側の失敗。やり直せば直りうる
- * - partial:   一部だけ保存された。#22 で RPC 化して解消する
+ * - partial:   一部だけ保存された（プロフィール保存などで使う）。
+ *              パッケージ・スポットの保存は #22 で RPC 化したので返さない
  */
 export type SaveResult = 'ok' | 'forbidden' | 'error' | 'partial';
 
+/**
+ * RPC（save_creator_package / save_creator_spot）の応答を SaveResult にする。
+ * 関数は SECURITY INVOKER で、他人のもの・存在しないものは RLS で0件になり
+ * false が返る。例外のときは関数全体がロールバックされ、何も保存されていない。
+ */
+export function rpcSaveResult(
+  data: unknown,
+  error: { code?: string; message?: string } | null,
+  label: string,
+): Exclude<SaveResult, 'partial'> {
+  if (error) {
+    console.error(`${label} failed:`, error.message);
+    // 42501 は RLS の WITH CHECK 違反や EXECUTE 権限なし（未ログイン）
+    return error.code === '42501' ? 'forbidden' : 'error';
+  }
+  if (data === true) return 'ok';
+  if (data === false) {
+    console.error(`${label} failed: 0 rows affected`);
+    return 'forbidden';
+  }
+  console.error(`${label} failed: unexpected response`, data);
+  return 'error';
+}
+
+/**
+ * パッケージ基本情報の保存。packages と package_translations を
+ * 1トランザクションで書く（#22）。途中で失敗しても一部だけ残らない。
+ */
 export async function updateCreatorPackage(
   packageId: string,
   input: CreatorPackageInput,
-): Promise<SaveResult> {
+): Promise<Exclude<SaveResult, 'partial'>> {
   const supabase = createClient();
-
-  // RLS に弾かれても HTTP 200 / 0件 が返るだけでエラーにならない。
-  // .select() で影響行を受け取り、0件なら失敗として扱う。
-  // これをしないと他人のパッケージを編集して「保存済み ✓」が出てしまう。
-  const { data, error } = await supabase.from('packages').update({
-    area_id: input.areaId,
-    price: input.price,
-    category_id: input.categoryId || null,
-    image_url: input.imageUrl || null,
-    duration_minutes: input.durationMinutes,
-    ...placeColumns('start', input.startPlace),
-    ...placeColumns('end', input.endPlace),
-  }).eq('id', packageId).select('id');
-
-  // 0件 = 自分のものではない。error = 通信・サーバー側の失敗。
-  // どちらも「自分が作成したコンテンツか確認してください」と出すと、
-  // 一時的なネットワークエラーで所有権を疑わせることになる。
-  if (error) {
-    console.error('updateCreatorPackage failed:', error.message);
-    return 'error';
-  }
-  if (!data || data.length === 0) {
-    console.error('updateCreatorPackage failed: 0 rows affected');
-    return 'forbidden';
-  }
-
-  const { error: tError } = await supabase.from('package_translations').upsert({
-    package_id: packageId,
-    language: 'ja',
-    title: input.title,
-    short_description: input.shortDescription,
-    description: input.description,
-  }, { onConflict: 'package_id,language' });
-
-  if (tError) {
-    // packages 側は既にコミット済み。エリア・価格などだけ保存され、
-    // タイトル・説明が古いまま残る。PostgREST では複文トランザクションを
-    // 張れないため、ここは RPC 化しないと解けない。#22
-    console.error('updateCreatorPackage translation failed:', tError.message);
-    return 'partial';
-  }
-  return 'ok';
+  const { data, error } = await supabase.rpc('save_creator_package', {
+    p_package_id: packageId,
+    p_area_id: input.areaId,
+    p_price: input.price,
+    p_category_id: input.categoryId || null,
+    p_image_url: input.imageUrl || null,
+    p_duration_minutes: input.durationMinutes,
+    p_start_place_id: input.startPlace?.place_id ?? null,
+    p_start_place_name: input.startPlace?.name ?? null,
+    p_start_latitude: input.startPlace?.latitude ?? null,
+    p_start_longitude: input.startPlace?.longitude ?? null,
+    p_end_place_id: input.endPlace?.place_id ?? null,
+    p_end_place_name: input.endPlace?.name ?? null,
+    p_end_latitude: input.endPlace?.latitude ?? null,
+    p_end_longitude: input.endPlace?.longitude ?? null,
+    p_title: input.title,
+    p_short_description: input.shortDescription,
+    p_description: input.description,
+  });
+  return rpcSaveResult(data, error, 'updateCreatorPackage');
 }
 
 export async function setPackageStatus(
@@ -2119,7 +2161,28 @@ export async function setPackageStatus(
   return true;
 }
 
-export async function deleteCreatorPackage(packageId: string): Promise<boolean> {
+export type DeleteCreatorPackageResult = 'ok' | 'purchased' | 'error';
+
+/**
+ * 削除の失敗理由を分類する。
+ *
+ * purchases.package_id は ON DELETE RESTRICT なので、1件でも売れていると
+ * 外部キー違反（23503）になる。購入履歴は返金・売上集計に要るので消さない。
+ * この場合は「権限が無い」とは別の理由として呼び出し側に伝える。#25
+ *
+ * packages を参照する他の外部キーは CASCADE / SET NULL なので、
+ * 23503 は purchases 由来のはずだが、制約名でも確かめる。
+ */
+export function classifyPackageDeleteError(
+  error: { code?: string | null; message?: string | null } | null,
+): Exclude<DeleteCreatorPackageResult, 'ok'> {
+  if (error?.code === '23503' && (error.message ?? '').includes('purchases_package_id_fkey')) {
+    return 'purchased';
+  }
+  return 'error';
+}
+
+export async function deleteCreatorPackage(packageId: string): Promise<DeleteCreatorPackageResult> {
   const supabase = createClient();
   // 削除も RLS に弾かれると 204 / 0件 で返る。消えたかを確認する。
   const { data, error } = await supabase
@@ -2127,11 +2190,16 @@ export async function deleteCreatorPackage(packageId: string): Promise<boolean> 
     .delete()
     .eq('id', packageId)
     .select('id');
-  if (error || !data || data.length === 0) {
-    console.error('deleteCreatorPackage failed:', error?.message ?? '0 rows affected');
-    return false;
+  if (error) {
+    const reason = classifyPackageDeleteError(error);
+    if (reason === 'error') console.error('deleteCreatorPackage failed:', error.message);
+    return reason;
   }
-  return true;
+  if (!data || data.length === 0) {
+    console.error('deleteCreatorPackage failed: 0 rows affected');
+    return 'error';
+  }
+  return 'ok';
 }
 
 /**
@@ -2334,14 +2402,11 @@ export async function createCreatorSpot(
 }
 
 /**
- * スポット1件の保存。**原子的ではない。**
+ * スポット1件の保存。spots・spot_translations・japanese_phrases・
+ * japanese_phrase_translations を1トランザクションで書く（#22）。
+ * 途中で失敗すると全体がロールバックされ、フレーズが消えたまま残らない。
  *
- * PostgREST 経由では複文トランザクションを張れないため、途中で失敗すると
- * 「false を返す（＝保存できませんでした と出る）のに spots の UPDATE だけは
- * コミット済み」という状態が残りうる。各書き込みの成否を返すのは
- * 「黙って失敗する」のを止めるためで、部分更新そのものは解消していない。
- *
- * 正攻法は保存全体を SECURITY INVOKER の Postgres 関数にまとめること。#22
+ * package_id でも絞るので、別パッケージのスポットIDを渡すと false になる。
  */
 export async function updateCreatorSpot(
   spotId: string,
@@ -2349,75 +2414,23 @@ export async function updateCreatorSpot(
   input: CreatorSpotInput,
 ): Promise<boolean> {
   const supabase = createClient();
-
-  // RLS に弾かれた更新は error ではなく 0件 で返る。delete と同じく
-  // .select() して実際に書けたかを確認する。void を返していると
-  // 呼び出し側が失敗を検出できず、保存できていないのに閉じてしまう。
-  const { data: updated, error: spotError } = await supabase.from('spots').update({
-    image_url: input.image_url || null,
-    video_url: input.video_url || null,
-    duration_minutes: input.duration_minutes || null,
-    map_url: input.map_url || null,
-    shop_url: input.shop_url || null,
-  }).eq('id', spotId).eq('package_id', packageId).select('id');
-
-  if (spotError || !updated || updated.length === 0) {
-    console.error('updateCreatorSpot spot failed:', spotError?.message ?? '0 rows affected');
-    return false;
-  }
-
-  const { error: transError } = await supabase.from('spot_translations').upsert({
-    spot_id: spotId,
-    language: 'ja',
-    name: input.name,
-    description: input.description,
-    local_tips: input.local_tips.filter(Boolean),
-    etiquette_tips: input.etiquette_tips.filter(Boolean),
-  }, { onConflict: 'spot_id,language' });
-
-  if (transError) {
-    console.error('updateCreatorSpot translation failed:', transError.message);
-    return false;
-  }
-
-  // フレーズは削除してから再挿入。
-  // select してから .in() で消す必要はない。1往復で済むうえ、
-  // こちらはエラーも受け取れる（旧実装は削除の失敗を握り潰していた）。
-  const { error: phraseDeleteError } = await supabase
-    .from('japanese_phrases')
-    .delete()
-    .eq('spot_id', spotId);
-
-  if (phraseDeleteError) {
-    console.error('updateCreatorSpot phrase delete failed:', phraseDeleteError.message);
-    return false;
-  }
-
-  for (let i = 0; i < input.phrases.length; i++) {
-    const phrase = input.phrases[i];
-    if (!phrase.japanese.trim()) continue;
-    const { data: p, error: phraseError } = await supabase
-      .from('japanese_phrases')
-      .insert({ spot_id: spotId, japanese: phrase.japanese, reading: phrase.reading, order: i + 1 })
-      .select()
-      .single();
-    // ここを握り潰すと、削除は通って挿入が落ちた場合に
-    // フレーズが消えたまま「保存されました」になる
-    if (phraseError || !p) {
-      console.error('updateCreatorSpot phrase insert failed:', phraseError?.message ?? 'no row returned');
-      return false;
-    }
-
-    const { error: meaningError } = await supabase.from('japanese_phrase_translations').insert({
-      phrase_id: p.id, language: 'ja', meaning: phrase.meaning, context: null,
-    });
-    if (meaningError) {
-      console.error('updateCreatorSpot phrase translation insert failed:', meaningError.message);
-      return false;
-    }
-  }
-
-  return true;
+  const { data, error } = await supabase.rpc('save_creator_spot', {
+    p_spot_id: spotId,
+    p_package_id: packageId,
+    p_image_url: input.image_url || null,
+    p_video_url: input.video_url || null,
+    p_duration_minutes: input.duration_minutes || null,
+    p_map_url: input.map_url || null,
+    p_shop_url: input.shop_url || null,
+    p_name: input.name,
+    p_description: input.description,
+    p_local_tips: input.local_tips.filter(Boolean),
+    p_etiquette_tips: input.etiquette_tips.filter(Boolean),
+    p_phrases: input.phrases
+      .filter((p) => p.japanese.trim())
+      .map((p) => ({ japanese: p.japanese, reading: p.reading, meaning: p.meaning })),
+  });
+  return rpcSaveResult(data, error, 'updateCreatorSpot') === 'ok';
 }
 
 export async function deleteCreatorSpot(

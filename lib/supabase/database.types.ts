@@ -34,6 +34,30 @@ export type Database = {
   }
   public: {
     Tables: {
+      api_usage: {
+        Row: {
+          count: number
+          day: string
+          kind: string
+          updated_at: string
+          user_id: string | null
+        }
+        Insert: {
+          count?: number
+          day: string
+          kind: string
+          updated_at?: string
+          user_id?: string | null
+        }
+        Update: {
+          count?: number
+          day?: string
+          kind?: string
+          updated_at?: string
+          user_id?: string | null
+        }
+        Relationships: []
+      }
       areas: {
         Row: {
           created_at: string
@@ -941,6 +965,73 @@ export type Database = {
           },
         ]
       }
+      revenue_ledger: {
+        Row: {
+          amount: number
+          creator_net: number
+          creator_user_id: string | null
+          currency: string
+          id: string
+          package_id: string | null
+          platform_fee: number
+          platform_fee_rate: number
+          purchase_id: string | null
+          recorded_at: string
+          sold_at: string
+          status: string
+        }
+        Insert: {
+          amount: number
+          creator_net: number
+          creator_user_id?: string | null
+          currency: string
+          id?: string
+          package_id?: string | null
+          platform_fee: number
+          platform_fee_rate: number
+          purchase_id?: string | null
+          recorded_at?: string
+          sold_at: string
+          status: string
+        }
+        Update: {
+          amount?: number
+          creator_net?: number
+          creator_user_id?: string | null
+          currency?: string
+          id?: string
+          package_id?: string | null
+          platform_fee?: number
+          platform_fee_rate?: number
+          purchase_id?: string | null
+          recorded_at?: string
+          sold_at?: string
+          status?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "revenue_ledger_creator_user_id_fkey"
+            columns: ["creator_user_id"]
+            isOneToOne: false
+            referencedRelation: "profiles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "revenue_ledger_package_id_fkey"
+            columns: ["package_id"]
+            isOneToOne: false
+            referencedRelation: "packages"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "revenue_ledger_purchase_id_fkey"
+            columns: ["purchase_id"]
+            isOneToOne: true
+            referencedRelation: "purchases"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       reviews: {
         Row: {
           comment: string | null
@@ -1106,6 +1197,65 @@ export type Database = {
         Args: { item_ids: string[]; times: string[] }
         Returns: undefined
       }
+      consume_api_usage: {
+        Args: {
+          p_global_limit?: number
+          p_kind: string
+          p_now?: string
+          p_user_id: string
+          p_user_limit: number
+        }
+        Returns: string | null
+      }
+      save_creator_package: {
+        Args: {
+          p_area_id: string
+          p_category_id: string | null
+          p_description: string
+          p_duration_minutes: number | null
+          p_end_latitude: number | null
+          p_end_longitude: number | null
+          p_end_place_id: string | null
+          p_end_place_name: string | null
+          p_image_url: string | null
+          p_package_id: string
+          p_price: number
+          p_short_description: string
+          p_start_latitude: number | null
+          p_start_longitude: number | null
+          p_start_place_id: string | null
+          p_start_place_name: string | null
+          p_title: string
+        }
+        Returns: boolean
+      }
+      save_creator_spot: {
+        Args: {
+          p_description: string
+          p_duration_minutes: number | null
+          p_etiquette_tips: string[]
+          p_image_url: string | null
+          p_local_tips: string[]
+          p_map_url: string | null
+          p_name: string
+          p_package_id: string
+          p_phrases: Json
+          p_shop_url: string | null
+          p_spot_id: string
+          p_video_url: string | null
+        }
+        Returns: boolean
+      }
+      get_my_creator_earnings: {
+        Args: never
+        Returns: {
+          creator_net: number
+          gross_amount: number
+          platform_fee: number
+          sales_count: number
+          unpaid_net: number
+        }[]
+      }
       get_chat_thread_summaries: {
         Args: never
         Returns: {
@@ -1125,6 +1275,15 @@ export type Database = {
       }
       recalc_package_rating: {
         Args: { target_package_id: string }
+        Returns: undefined
+      }
+      release_api_usage: {
+        Args: {
+          p_day: string
+          p_include_global?: boolean
+          p_kind: string
+          p_user_id: string
+        }
         Returns: undefined
       }
       reorder_plan_items: { Args: { item_ids: string[] }; Returns: undefined }
