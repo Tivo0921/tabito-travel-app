@@ -112,9 +112,10 @@ async function handleChargeRefunded(event: Stripe.Event) {
 
   switch (result.outcome) {
     case 'not_found':
-      // 購入者が退会して購入記録が消えた、または別サービスの決済。
-      // 退会済みの場合、台帳（purchase_id が NULL）は completed のまま残るので人の対応が要る
-      console.error('stripe webhook: refunded charge has no purchase record (needs manual action)', log);
+      // 返金は DB に控えたので、購入記録が後から入る場合はそのとき反映される。
+      // 購入者が退会して購入記録が消えていた場合は、台帳（purchase_id が NULL）が
+      // completed のまま残るので人の対応が要る
+      console.error('stripe webhook: refunded charge has no purchase record yet (refund kept as pending; check if buyer deleted account)', log);
       break;
     case 'partial':
       // 一部返金の按分は未決定（#85）。台帳は変えていないので、人が把握する必要がある

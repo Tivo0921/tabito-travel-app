@@ -193,5 +193,72 @@ BEGIN
   RAISE NOTICE 'PASS 11: refunded_amount >= 0';
 END $$;
 
+-- 12. 全額返金で、その購入のチャットは read_only になる（一部返金では open のまま）
+INSERT INTO public.purchases (user_id, package_id, amount, currency, status, stripe_session_id, stripe_payment_intent_id) VALUES
+  ('00000000-0000-0000-0000-0000000000a1', '00000000-0000-0000-0000-0000000000d2', 1000, 'JPY', 'completed', 'cs_rf_4', 'pi_rf_4');
+INSERT INTO public.chat_threads (purchase_id, package_id, buyer_id, creator_id)
+SELECT id, package_id, user_id, '00000000-0000-0000-0000-0000000000c1' FROM public.purchases WHERE stripe_payment_intent_id = 'pi_rf_4';
+SET LOCAL ROLE service_role;
+DO $$
+BEGIN
+  ASSERT public.apply_stripe_refund('pi_rf_4', 100, false) = 'partial', 'partial';
+  ASSERT (SELECT t.status FROM public.chat_threads t JOIN public.purchases p ON p.id = t.purchase_id
+          WHERE p.stripe_payment_intent_id = 'pi_rf_4') = 'open', 'partial keeps chat open';
+  ASSERT public.apply_stripe_refund('pi_rf_4', 1000, true) = 'refunded', 'full';
+  ASSERT (SELECT t.status FROM public.chat_threads t JOIN public.purchases p ON p.id = t.purchase_id
+          WHERE p.stripe_payment_intent_id = 'pi_rf_4') = 'read_only', 'full makes chat read_only';
+  RAISE NOTICE 'PASS 12: 全額返金でチャットは read_only';
+END $$;
+
+-- 13. 購入記録より先に返金が届いた場合: 控えておき、後から入る購入記録を refunded にする
+DO $$
+BEGIN
+  ASSERT public.apply_stripe_refund('pi_rf_late', 1500, true) = 'not_found', 'not yet recorded';
+  ASSERT public.apply_stripe_refund('pi_rf_late', 0, false) = 'not_found', 'older event';
+END $$;
+RESET ROLE;
+DO $$
+BEGIN
+  ASSERT (SELECT amount_refunded FROM public.pending_stripe_refunds WHERE payment_intent_id = 'pi_rf_late') = 1500, 'pending kept max';
+  ASSERT (SELECT fully_refunded FROM public.pending_stripe_refunds WHERE payment_intent_id = 'pi_rf_late'), 'pending kept full flag';
+END $$;
+-- verify / Webhook と同じ形の INSERT（status は completed で来る）
+INSERT INTO public.purchases (user_id, package_id, amount, currency, status, stripe_session_id, stripe_payment_intent_id) VALUES
+  ('00000000-0000-0000-0000-0000000000a1', '00000000-0000-0000-0000-0000000000d2', 1500, 'JPY', 'completed', 'cs_rf_late', 'pi_rf_late')
+ON CONFLICT (stripe_session_id) DO NOTHING;
+-- 一部返金の控えなら completed のまま入り、累計だけ入る
+INSERT INTO public.pending_stripe_refunds (payment_intent_id, amount_refunded, fully_refunded) VALUES ('pi_rf_late2', 200, false);
+INSERT INTO public.purchases (user_id, package_id, amount, currency, status, stripe_session_id, stripe_payment_intent_id) VALUES
+  ('00000000-0000-0000-0000-0000000000a1', '00000000-0000-0000-0000-0000000000d2', 1500, 'JPY', 'completed', 'cs_rf_late2', 'pi_rf_late2');
+DO $$
+BEGIN
+  ASSERT (SELECT status FROM t_p WHERE pi = 'pi_rf_late') = 'refunded', 'late insert lands refunded';
+  ASSERT (SELECT refunded_amount FROM t_p WHERE pi = 'pi_rf_late') = 1500, 'late insert amount';
+  ASSERT NOT EXISTS (SELECT 1 FROM public.revenue_ledger l JOIN public.purchases p ON p.id = l.purchase_id
+                     WHERE p.stripe_payment_intent_id = 'pi_rf_late'), 'refunded insert not in ledger';
+  ASSERT (SELECT status FROM t_p WHERE pi = 'pi_rf_late2') = 'completed', 'partial pending keeps completed';
+  ASSERT (SELECT refunded_amount FROM t_p WHERE pi = 'pi_rf_late2') = 200, 'partial pending amount';
+  ASSERT (SELECT ledger_status FROM t_p WHERE pi = 'pi_rf_late2') = 'completed', 'partial pending ledger';
+  RAISE NOTICE 'PASS 13: 先に届いた返金は後から入る購入記録に反映される';
+END $$;
+
+-- 14. 利用者は控えを読み書きできない
+SET LOCAL ROLE authenticated;
+DO $$
+BEGIN
+  BEGIN
+    PERFORM 1 FROM public.pending_stripe_refunds;
+    RAISE EXCEPTION 'authenticated should not read pending';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    INSERT INTO public.pending_stripe_refunds (payment_intent_id, amount_refunded, fully_refunded) VALUES ('pi_x', 1, true);
+    RAISE EXCEPTION 'authenticated should not insert pending';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  RAISE NOTICE 'PASS 14: 利用者は控えを読み書きできない';
+END $$;
+RESET ROLE;
+
 DO $$ BEGIN RAISE NOTICE 'ALL PASS'; END $$;
 ROLLBACK;

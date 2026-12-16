@@ -10,6 +10,7 @@
 --     収益分配の台帳は既存トリガー（purchases_record_revenue）が status を追従させ、
 --     クリエイターの集計（get_my_creator_earnings は completed だけ数える）から外れる。
 --     分配の取り消しは「元の分配をそのまま取り消す」だけで、新しい率や按分は決めない。
+--     その購入のチャット（chat_threads）は read_only にする。過去のやり取りは読めるが送信はできない。
 -- - 一部返金: refunded_amount に累計を記録するだけ。閲覧は維持し、台帳は変えない。
 --     一部返金を手数料・クリエイター取り分にどう按分するかはオーナー未決定（#85 の質問 2・3）。
 --     決まるまで台帳には反映しないので、一部返金をした場合は人が台帳とのずれを把握する必要がある。
@@ -18,6 +19,12 @@
 -- Stripe の charge.refunded は返金額の累計（amount_refunded）を持つ。差分を足さず、
 -- 累計で上書きする。同じイベントの再送や、古いイベントが後から届いた場合でも
 -- 値が戻らないよう GREATEST を取る。refunded から completed へは戻さない。
+--
+-- 【購入記録より先に返金が届いた場合】
+-- checkout.session.completed の処理が遅れている間に返金されると、購入記録がまだ無い。
+-- そのときは返金を pending_stripe_refunds に PaymentIntent ID で控えておき、
+-- 後から購入記録が INSERT された時点でトリガーが反映する（後から completed で入って
+-- 閲覧できてしまうのを防ぐ）。控えには購入者を特定する列を持たせない。
 
 ALTER TABLE public.purchases
   ADD COLUMN IF NOT EXISTS refunded_amount integer NOT NULL DEFAULT 0
@@ -35,10 +42,66 @@ UPDATE public.purchases
  WHERE status = 'refunded' AND refunded_amount = 0 AND amount > 0;
 
 -- ────────────────────────────────────────────────
+-- 購入記録より先に届いた返金の控え
+-- ────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS public.pending_stripe_refunds (
+  payment_intent_id text PRIMARY KEY,
+  amount_refunded integer NOT NULL CONSTRAINT pending_stripe_refunds_amount_nonneg CHECK (amount_refunded >= 0),
+  fully_refunded boolean NOT NULL,
+  received_at timestamptz NOT NULL DEFAULT now()
+);
+
+COMMENT ON TABLE public.pending_stripe_refunds IS
+  '購入記録が無い時点で届いた Stripe の返金。購入記録の INSERT 時に反映する（#85）';
+
+ALTER TABLE public.pending_stripe_refunds ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.pending_stripe_refunds FROM PUBLIC, anon, authenticated;
+
+-- 購入記録の INSERT 時に控えを反映する。status を refunded にして入れるので、
+-- 台帳のトリガー（completed の INSERT だけを記録する）はその購入を記録しない
+CREATE OR REPLACE FUNCTION public.purchases_apply_pending_refund()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_pending public.pending_stripe_refunds%ROWTYPE;
+BEGIN
+  IF NEW.stripe_payment_intent_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+  SELECT * INTO v_pending
+    FROM public.pending_stripe_refunds
+   WHERE payment_intent_id = NEW.stripe_payment_intent_id;
+  IF NOT FOUND THEN
+    RETURN NEW;
+  END IF;
+
+  NEW.refunded_amount := GREATEST(coalesce(NEW.refunded_amount, 0), v_pending.amount_refunded);
+  NEW.refunded_at := coalesce(NEW.refunded_at, v_pending.received_at);
+  IF v_pending.fully_refunded
+     OR (NEW.amount > 0 AND NEW.refunded_amount >= NEW.amount)
+  THEN
+    NEW.status := 'refunded';
+  END IF;
+  -- 控えは消さない（ON CONFLICT DO NOTHING で INSERT されなかった場合にも失わないため）
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS purchases_apply_pending_refund ON public.purchases;
+CREATE TRIGGER purchases_apply_pending_refund
+  BEFORE INSERT ON public.purchases
+  FOR EACH ROW EXECUTE FUNCTION public.purchases_apply_pending_refund();
+
+REVOKE ALL ON FUNCTION public.purchases_apply_pending_refund() FROM PUBLIC, anon, authenticated;
+
+-- ────────────────────────────────────────────────
 -- 返金の反映
 --
 -- 戻り値:
---   'not_found'  … その PaymentIntent の購入記録が無い
+--   'not_found'  … その PaymentIntent の購入記録が無い（返金は pending_stripe_refunds に控えた）
 --   'refunded'   … 全額返金として status を refunded にした（すでに refunded の場合も含む）
 --   'partial'    … 一部返金として累計だけ記録した
 --   'unchanged'  … 返金額が増えていない（再送・順序の入れ替わり）
@@ -71,12 +134,24 @@ BEGIN
    FOR UPDATE;
 
   IF NOT FOUND THEN
+    INSERT INTO public.pending_stripe_refunds AS pr (payment_intent_id, amount_refunded, fully_refunded)
+    VALUES (p_payment_intent_id, p_amount_refunded, coalesce(p_fully_refunded, false))
+    ON CONFLICT (payment_intent_id) DO UPDATE
+      SET amount_refunded = GREATEST(pr.amount_refunded, EXCLUDED.amount_refunded),
+          fully_refunded = pr.fully_refunded OR EXCLUDED.fully_refunded;
     RETURN 'not_found';
   END IF;
 
   v_new_refunded := GREATEST(v_purchase.refunded_amount, p_amount_refunded);
   v_full := coalesce(p_fully_refunded, false)
             OR (v_purchase.amount > 0 AND v_new_refunded >= v_purchase.amount);
+
+  IF v_full THEN
+    -- 返金済みの購入のチャットは送信できなくする（過去のやり取りは読める）。冪等
+    UPDATE public.chat_threads
+       SET status = 'read_only', updated_at = now()
+     WHERE purchase_id = v_purchase.id AND status = 'open';
+  END IF;
 
   IF v_new_refunded = v_purchase.refunded_amount
      AND (NOT v_full OR v_purchase.status = 'refunded')
