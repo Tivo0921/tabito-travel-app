@@ -8,11 +8,11 @@ vi.mock('@/lib/stripe', async () => {
   return { stripe: new S('sk_test_dummy') };
 });
 
-const { upsert, from } = vi.hoisted(() => {
+const { upsert, from, rpc } = vi.hoisted(() => {
   const upsert = vi.fn();
-  return { upsert, from: vi.fn(() => ({ upsert })) };
+  return { upsert, from: vi.fn(() => ({ upsert })), rpc: vi.fn() };
 });
-vi.mock('@/lib/supabase/service', () => ({ createServiceClient: () => ({ from }) }));
+vi.mock('@/lib/supabase/service', () => ({ createServiceClient: () => ({ from, rpc }) }));
 
 import { POST } from '@/app/api/stripe/webhook/route';
 import { stripe as realStripe } from '@/lib/stripe';
@@ -54,6 +54,8 @@ beforeEach(() => {
   upsert.mockReset();
   from.mockClear();
   upsert.mockResolvedValue({ data: null, error: null });
+  rpc.mockReset();
+  rpc.mockResolvedValue({ data: 'refunded', error: null });
   vi.stubEnv('STRIPE_WEBHOOK_SECRET', SECRET);
   vi.spyOn(console, 'error').mockImplementation(() => {});
   vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -200,12 +202,125 @@ describe('POST /api/stripe/webhook: checkout.session.completed', () => {
 });
 
 describe('POST /api/stripe/webhook: 対象外のイベント', () => {
-  it.each(['payment_intent.succeeded', 'charge.refunded', 'checkout.session.expired'])(
+  it.each(['payment_intent.succeeded', 'charge.refund.updated', 'checkout.session.expired'])(
     '%s は何もせず 200',
     async (type) => {
       const res = await POST(req(event(type, { id: 'obj_1' })));
       expect(res.status).toBe(200);
       expect(from).not.toHaveBeenCalled();
+      expect(rpc).not.toHaveBeenCalled();
     },
   );
+});
+
+function charge(over: Partial<Record<string, unknown>> = {}) {
+  return {
+    id: 'ch_test_1',
+    object: 'charge',
+    amount: 1500,
+    amount_refunded: 1500,
+    refunded: true,
+    currency: 'jpy',
+    payment_intent: 'pi_test_1',
+    ...over,
+  };
+}
+
+describe('POST /api/stripe/webhook: charge.refunded (#85)', () => {
+  it('全額返金: PaymentIntent・累計額・全額フラグで apply_stripe_refund を呼び 200', async () => {
+    const res = await POST(req(event('charge.refunded', charge())));
+    expect(res.status).toBe(200);
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(rpc).toHaveBeenCalledWith('apply_stripe_refund', {
+      p_payment_intent_id: 'pi_test_1',
+      p_amount_refunded: 1500,
+      p_fully_refunded: true,
+    });
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it('一部返金: 全額フラグ false・累計額を渡し、台帳未反映の警告を出して 200', async () => {
+    rpc.mockResolvedValue({ data: 'partial', error: null });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const res = await POST(req(event('charge.refunded', charge({ amount_refunded: 500, refunded: false }))));
+    expect(res.status).toBe(200);
+    expect(rpc).toHaveBeenCalledWith('apply_stripe_refund', {
+      p_payment_intent_id: 'pi_test_1',
+      p_amount_refunded: 500,
+      p_fully_refunded: false,
+    });
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('partial refund'),
+      expect.objectContaining({ charge_id: 'ch_test_1' }),
+    );
+  });
+
+  it('payment_intent が展開済みオブジェクトでも id を渡す', async () => {
+    await POST(req(event('charge.refunded', charge({ payment_intent: { id: 'pi_expanded', object: 'payment_intent' } }))));
+    expect(rpc).toHaveBeenCalledWith('apply_stripe_refund', expect.objectContaining({ p_payment_intent_id: 'pi_expanded' }));
+  });
+
+  it('payment_intent が無い Charge は DB に触らず 200（再送しても直らない）', async () => {
+    const res = await POST(req(event('charge.refunded', charge({ payment_intent: null }))));
+    expect(res.status).toBe(200);
+    expect(rpc).not.toHaveBeenCalled();
+    expect(console.error).toHaveBeenCalled();
+  });
+
+  it.each([-1, 1.5, null, '1500'])('amount_refunded が不正（%s）なら DB に触らず 200', async (v) => {
+    const res = await POST(req(event('charge.refunded', charge({ amount_refunded: v }))));
+    expect(res.status).toBe(200);
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it('購入記録が無い（not_found）なら人の対応が要るとログに残して 200', async () => {
+    rpc.mockResolvedValue({ data: 'not_found', error: null });
+    const res = await POST(req(event('charge.refunded', charge())));
+    expect(res.status).toBe(200);
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringContaining('no purchase record'),
+      expect.objectContaining({ charge_id: 'ch_test_1', event_id: 'evt_1' }),
+    );
+  });
+
+  it('再送・古いイベント（unchanged）は 200', async () => {
+    rpc.mockResolvedValue({ data: 'unchanged', error: null });
+    const res = await POST(req(event('charge.refunded', charge())));
+    expect(res.status).toBe(200);
+  });
+
+  it('DB の一時的な失敗は 500（Stripe が再送する）', async () => {
+    rpc.mockResolvedValue({ data: null, error: { code: '57014', message: 'canceling statement' } });
+    const res = await POST(req(event('charge.refunded', charge())));
+    expect(res.status).toBe(500);
+  });
+
+  it('関数が引数を拒否した（22023）なら 200', async () => {
+    rpc.mockResolvedValue({ data: null, error: { code: '22023', message: 'bad' } });
+    const res = await POST(req(event('charge.refunded', charge())));
+    expect(res.status).toBe(200);
+  });
+
+  it('関数が想定外の値を返したら 500', async () => {
+    rpc.mockResolvedValue({ data: 'weird', error: null });
+    const res = await POST(req(event('charge.refunded', charge())));
+    expect(res.status).toBe(500);
+  });
+
+  it('署名が不正な charge.refunded は 400 で DB に触らない', async () => {
+    const res = await POST(req(event('charge.refunded', charge()), 't=1,v1=deadbeef'));
+    expect(res.status).toBe(400);
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it('ログに署名ヘッダや secret を出さない', async () => {
+    rpc.mockResolvedValue({ data: null, error: { code: '57014', message: 'x' } });
+    const payload = event('charge.refunded', charge());
+    const r = req(payload);
+    const sig = r.headers.get('stripe-signature')!;
+    await POST(r);
+    const logged = JSON.stringify((console.error as unknown as { mock: { calls: unknown[] } }).mock.calls);
+    expect(logged).not.toContain(SECRET);
+    expect(logged).not.toContain(sig);
+  });
 });

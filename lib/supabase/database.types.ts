@@ -921,6 +921,8 @@ export type Database = {
           id: string
           package_id: string
           purchased_at: string
+          refunded_amount: number
+          refunded_at: string | null
           status: string
           stripe_payment_intent_id: string | null
           stripe_session_id: string | null
@@ -932,6 +934,8 @@ export type Database = {
           id?: string
           package_id: string
           purchased_at?: string
+          refunded_amount?: number
+          refunded_at?: string | null
           status?: string
           stripe_payment_intent_id?: string | null
           stripe_session_id?: string | null
@@ -943,6 +947,8 @@ export type Database = {
           id?: string
           package_id?: string
           purchased_at?: string
+          refunded_amount?: number
+          refunded_at?: string | null
           status?: string
           stripe_payment_intent_id?: string | null
           stripe_session_id?: string | null
@@ -1245,6 +1251,14 @@ export type Database = {
           p_video_url: string | null
         }
         Returns: boolean
+      }
+      apply_stripe_refund: {
+        Args: {
+          p_amount_refunded: number
+          p_fully_refunded: boolean
+          p_payment_intent_id: string
+        }
+        Returns: string
       }
       get_my_creator_earnings: {
         Args: never
