@@ -41,6 +41,12 @@ UPDATE public.purchases
    SET refunded_amount = amount
  WHERE status = 'refunded' AND refunded_amount = 0 AND amount > 0;
 
+-- 既存の返金済み購入のチャットも、新しい返金と同じく送信できなくする
+UPDATE public.chat_threads t
+   SET status = 'read_only', updated_at = now()
+  FROM public.purchases p
+ WHERE p.id = t.purchase_id AND p.status = 'refunded' AND t.status = 'open';
+
 -- ────────────────────────────────────────────────
 -- 購入記録より先に届いた返金の控え
 -- ────────────────────────────────────────────────
@@ -71,6 +77,9 @@ BEGIN
   IF NEW.stripe_payment_intent_id IS NULL THEN
     RETURN NEW;
   END IF;
+  -- apply_stripe_refund と同じ鍵で直列化する。同時に走っても、後から来た側が
+  -- 先の側の確定した行を見る（READ COMMITTED は文ごとにスナップショットを取り直す）
+  PERFORM pg_advisory_xact_lock(hashtextextended('stripe_pi:' || NEW.stripe_payment_intent_id, 0));
   SELECT * INTO v_pending
     FROM public.pending_stripe_refunds
    WHERE payment_intent_id = NEW.stripe_payment_intent_id;
@@ -85,6 +94,8 @@ BEGIN
   THEN
     NEW.status := 'refunded';
   END IF;
+  -- 先に届いた全額返金は台帳に行を作らない（completed の INSERT だけが記録対象）。
+  -- クリエイターの集計は通常経路（refunded 行）と同じ結果になる
   -- 控えは消さない（ON CONFLICT DO NOTHING で INSERT されなかった場合にも失わないため）
   RETURN NEW;
 END;
@@ -127,6 +138,9 @@ BEGIN
   IF p_amount_refunded IS NULL OR p_amount_refunded < 0 THEN
     RAISE EXCEPTION 'amount_refunded must be >= 0' USING ERRCODE = '22023';
   END IF;
+
+  -- 購入記録の INSERT（purchases_apply_pending_refund）と直列化する
+  PERFORM pg_advisory_xact_lock(hashtextextended('stripe_pi:' || p_payment_intent_id, 0));
 
   SELECT * INTO v_purchase
     FROM public.purchases
